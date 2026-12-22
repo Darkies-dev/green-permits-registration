@@ -5,16 +5,18 @@ Usage (from the backend/ directory):
 """
 
 from app.config import settings
-from app.database import Base, SessionLocal, engine
+from app.database import SessionLocal, engine, init_database
 from app.models import registration as _registration_models  # noqa: F401
 from app.services.google_sheets import sync_pending_records
 
 
 def main() -> int:
-    Base.metadata.create_all(bind=engine)
+    init_database(engine)
 
     if not settings.google_sheets_enabled:
-        print("Google Sheets integration is disabled (GOOGLE_SHEETS_ENABLED=false). No sync attempted.")
+        print(
+            "Google Sheets integration is disabled (GOOGLE_SHEETS_ENABLED=false). No sync attempted."
+        )
         return 0
 
     db = SessionLocal()
@@ -32,17 +34,18 @@ def main() -> int:
     for item in results:
         reg_id = item["registrationId"]
         reg_type = item["registrationType"]
+        operation = item.get("operation", "upsert")
         sync_status = item["syncStatus"]
         attempts = item["attemptCount"]
         last_error = item["lastError"]
 
         if sync_status == "synced":
             synced_count += 1
-            print(f"[SYNCED] {reg_id} ({reg_type}) - attempt #{attempts}")
+            print(f"[SYNCED] {reg_id} ({reg_type}/{operation}) - attempt #{attempts}")
         else:
             failed_count += 1
             print(
-                f"[{str(sync_status).upper()}] {reg_id} ({reg_type}) - attempt #{attempts}: {last_error}"
+                f"[{str(sync_status).upper()}] {reg_id} ({reg_type}/{operation}) - attempt #{attempts}: {last_error}"
             )
 
     print(f"Summary: {synced_count} synced, {failed_count} failed/pending.")

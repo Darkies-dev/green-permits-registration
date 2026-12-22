@@ -1,7 +1,7 @@
 from collections.abc import Generator
 from pathlib import Path
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import Engine, create_engine, event, inspect, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
@@ -47,6 +47,45 @@ SessionLocal = sessionmaker(
 
 class Base(DeclarativeBase):
     """Base class for SQLAlchemy ORM models."""
+
+
+def run_safe_migrations(target_engine: Engine = engine) -> None:
+    """Safely add new columns to existing SQLite tables without losing data."""
+    inspector = inspect(target_engine)
+    existing_tables = set(inspector.get_table_names())
+
+    alter_specs: dict[str, list[tuple[str, str]]] = {
+        "buyer_registrations": [
+            ("is_deleted", "BOOLEAN NOT NULL DEFAULT 0"),
+            ("deleted_at", "DATETIME"),
+            ("deleted_by", "VARCHAR(150)"),
+        ],
+        "seller_registrations": [
+            ("is_deleted", "BOOLEAN NOT NULL DEFAULT 0"),
+            ("deleted_at", "DATETIME"),
+            ("deleted_by", "VARCHAR(150)"),
+        ],
+        "google_sheets_sync_records": [
+            ("operation", "VARCHAR(16) NOT NULL DEFAULT 'upsert'"),
+        ],
+    }
+
+    with target_engine.begin() as conn:
+        for table_name, columns_to_ensure in alter_specs.items():
+            if table_name not in existing_tables:
+                continue
+            existing_cols = {col["name"] for col in inspector.get_columns(table_name)}
+            for col_name, col_ddl in columns_to_ensure:
+                if col_name not in existing_cols:
+                    conn.execute(
+                        text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_ddl}")
+                    )
+
+
+def init_database(target_engine: Engine = engine) -> None:
+    """Create missing tables and apply non-destructive column migrations."""
+    Base.metadata.create_all(bind=target_engine)
+    run_safe_migrations(target_engine)
 
 
 def get_db() -> Generator[Session, None, None]:

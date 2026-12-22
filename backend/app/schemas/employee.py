@@ -14,6 +14,7 @@ class EmployeeSessionResponse(BaseModel):
     """Authenticated employee session metadata (never includes secrets)."""
 
     username: str
+    role: str
     authenticated: bool
     expiresAt: datetime
 
@@ -33,6 +34,8 @@ class DashboardStatsResponse(BaseModel):
     totalRegistrations: int
     recentBuyerRegistrations: int
     recentSellerRegistrations: int
+    archivedBuyerRegistrations: int
+    archivedSellerRegistrations: int
     recentWindowDays: int
     pendingGoogleSheetsSyncs: int
     failedGoogleSheetsSyncs: int

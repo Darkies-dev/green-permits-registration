@@ -9,9 +9,9 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from app.config import settings
-from app.database import Base, SessionLocal, engine
+from app.database import SessionLocal, engine, init_database
 from app.models import registration as _registration_models  # noqa: F401
-from app.routers import employee_router, registrations_router
+from app.routers import admin_router, employee_router, registrations_router
 from app.services.google_sheets import sync_pending_records
 
 logger = logging.getLogger(__name__)
@@ -19,9 +19,9 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """Validate production security settings, init SQLite tables, and retry syncs."""
+    """Validate production security settings, init/migrate SQLite tables, and retry syncs."""
     settings.validate_production_config()
-    Base.metadata.create_all(bind=engine)
+    init_database(engine)
 
     if settings.google_sheets_configured:
         db = SessionLocal()
@@ -75,7 +75,7 @@ async def security_and_size_middleware(request: Request, call_next: Any) -> Any:
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
-    if request.url.path.startswith("/api/employee"):
+    if request.url.path.startswith("/api/employee") or request.url.path.startswith("/api/admin"):
         response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -84,12 +84,13 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization"],
 )
 
 app.include_router(registrations_router)
 app.include_router(employee_router)
+app.include_router(admin_router)
 
 
 @app.get("/api/health", tags=["Health"])

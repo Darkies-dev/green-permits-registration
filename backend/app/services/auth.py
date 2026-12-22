@@ -4,7 +4,7 @@ import hmac
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Annotated, Any
 
 import jwt
 from fastapi import Depends, HTTPException, Request, status
@@ -24,6 +24,7 @@ class EmployeeIdentity:
     """Verified employee identity extracted from a valid JWT."""
 
     username: str
+    role: str
     jti: str
     expires_at: datetime
 
@@ -126,6 +127,16 @@ def revoke_token_if_valid(token: str | None, db: Session) -> None:
         db.rollback()
 
 
+def verify_csrf_origin(request: Request) -> None:
+    """Reject cross-origin cookie-authenticated state-changing requests."""
+    origin = request.headers.get("Origin")
+    if origin and origin.rstrip("/") not in settings.cors_origins:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Origin not permitted.",
+        )
+
+
 def get_current_employee(
     request: Request,
     db: Session = Depends(get_db),
@@ -179,8 +190,22 @@ def get_current_employee(
             detail="Your session has ended. Please log in again.",
         )
 
+    # Role is always derived server-side from configuration, never from client input.
     return EmployeeIdentity(
         username=subject,
+        role=settings.resolved_employee_role,
         jti=jti,
         expires_at=datetime.fromtimestamp(exp_ts, tz=timezone.utc),
     )
+
+
+def require_admin(
+    employee: Annotated[EmployeeIdentity, Depends(get_current_employee)],
+) -> EmployeeIdentity:
+    """Enforce server-side administrator authorization on management endpoints."""
+    if employee.role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Administrator access is required for this operation.",
+        )
+    return employee

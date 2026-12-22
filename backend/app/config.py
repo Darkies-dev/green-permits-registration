@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     # Employee portal authentication settings
     employee_username: str = ""
     employee_password: str = ""
+    employee_role: str = "admin"
     jwt_secret_key: str = ""
     jwt_expiry_minutes: int = 60
     employee_cookie_name: str = "gp_employee_session"
@@ -87,6 +88,10 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.app_env.strip().lower() == "production"
+
+    @property
+    def resolved_employee_role(self) -> str:
+        return self.employee_role.strip().lower() or "employee"
 
     def validate_production_config(self) -> None:
         """Fail fast at startup if APP_ENV=production lacks required security settings."""

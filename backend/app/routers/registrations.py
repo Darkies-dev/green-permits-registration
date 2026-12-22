@@ -71,6 +71,7 @@ def create_buyer_registration(
     sync_record = GoogleSheetsSyncRecord(
         registration_id=registration_id,
         registration_type="buyer",
+        operation="upsert",
         sync_status="pending",
         attempt_count=0,
     )
@@ -147,6 +148,7 @@ def create_seller_registration(
     sync_record = GoogleSheetsSyncRecord(
         registration_id=registration_id,
         registration_type="seller",
+        operation="upsert",
         sync_status="pending",
         attempt_count=0,
     )

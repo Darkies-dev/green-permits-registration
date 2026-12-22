@@ -1,4 +1,5 @@
 from app.models.registration import (
+    AdminAuditLog,
     BuyerRegistration,
     GoogleSheetsSyncRecord,
     RevokedEmployeeToken,
@@ -10,4 +11,5 @@ __all__ = [
     "SellerRegistration",
     "GoogleSheetsSyncRecord",
     "RevokedEmployeeToken",
+    "AdminAuditLog",
 ]

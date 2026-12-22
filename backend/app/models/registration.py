@@ -1,13 +1,13 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import JSON, DateTime, Float, Integer, String, Text
+from sqlalchemy import JSON, Boolean, DateTime, Float, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
 
 
 class RegistrationCommonMixin:
-    """Shared server-generated metadata columns for registration tables."""
+    """Shared server-generated metadata and soft-delete columns for registrations."""
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     registration_id: Mapped[str] = mapped_column(
@@ -20,6 +20,15 @@ class RegistrationCommonMixin:
         DateTime(timezone=True),
         nullable=False,
         default=lambda: datetime.now(timezone.utc),
+    )
+    is_deleted: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, index=True
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    deleted_by: Mapped[str | None] = mapped_column(
+        String(150), nullable=True
     )
 
 
@@ -107,7 +116,7 @@ class SellerRegistration(RegistrationCommonMixin, Base):
 
 
 class GoogleSheetsSyncRecord(Base):
-    """Tracks Google Sheets synchronisation status separately from registration status."""
+    """Tracks Google Sheets synchronisation status and operation separately from registration status."""
 
     __tablename__ = "google_sheets_sync_records"
 
@@ -116,6 +125,9 @@ class GoogleSheetsSyncRecord(Base):
         String(32), unique=True, index=True, nullable=False
     )
     registration_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    operation: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="upsert"
+    )
     sync_status: Mapped[str] = mapped_column(
         String(16), nullable=False, default="pending", index=True
     )
@@ -149,6 +161,24 @@ class RevokedEmployeeToken(Base):
     jti: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     revoked_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+
+
+class AdminAuditLog(Base):
+    """Non-PII audit trail for administrative registration and reconciliation actions."""
+
+    __tablename__ = "admin_audit_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    admin_username: Mapped[str] = mapped_column(String(150), nullable=False, index=True)
+    action: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    registration_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    registration_type: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    details: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
         default=lambda: datetime.now(timezone.utc),

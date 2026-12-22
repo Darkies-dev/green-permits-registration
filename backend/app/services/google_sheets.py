@@ -85,7 +85,7 @@ SELLER_HEADERS = [
     "Additional Information",
 ]
 
-# In-process lock serialises worksheet reads/appends within a single Python process.
+# In-process lock serialises worksheet reads/writes within a single Python process.
 # Note: This does not coordinate across multiple independent OS processes (e.g.
 # multi-worker Uvicorn or a concurrent CLI run); column-A existence checks provide
 # idempotency per operation, and production multi-worker setups should use a single
@@ -217,36 +217,35 @@ class GoogleSheetsService:
         )
         return build("sheets", "v4", credentials=credentials, cache_discovery=False)
 
+    def _get_sheet_map(self, service: Any) -> dict[str, int]:
+        metadata = (
+            service.spreadsheets()
+            .get(
+                spreadsheetId=self._spreadsheet_id,
+                fields="sheets.properties(sheetId,title)",
+            )
+            .execute()
+        )
+        return {
+            sheet["properties"]["title"]: int(sheet["properties"]["sheetId"])
+            for sheet in metadata.get("sheets", [])
+            if "properties" in sheet
+            and "title" in sheet["properties"]
+            and "sheetId" in sheet["properties"]
+        }
+
     def check_connectivity(self) -> list[str]:
         """Verify spreadsheet access and return existing worksheet titles."""
         service = self._create_client()
-        metadata = (
-            service.spreadsheets()
-            .get(spreadsheetId=self._spreadsheet_id, fields="sheets.properties.title")
-            .execute()
-        )
-        return [
-            sheet["properties"]["title"]
-            for sheet in metadata.get("sheets", [])
-            if "properties" in sheet and "title" in sheet["properties"]
-        ]
+        return list(self._get_sheet_map(service).keys())
 
     def _ensure_worksheet_and_headers(
         self, service: Any, sheet_name: str, headers: list[str]
-    ) -> None:
-        metadata = (
-            service.spreadsheets()
-            .get(spreadsheetId=self._spreadsheet_id, fields="sheets.properties.title")
-            .execute()
-        )
-        existing_titles = {
-            sheet["properties"]["title"]
-            for sheet in metadata.get("sheets", [])
-            if "properties" in sheet and "title" in sheet["properties"]
-        }
+    ) -> int:
+        sheet_map = self._get_sheet_map(service)
 
-        if sheet_name not in existing_titles:
-            (
+        if sheet_name not in sheet_map:
+            resp = (
                 service.spreadsheets()
                 .batchUpdate(
                     spreadsheetId=self._spreadsheet_id,
@@ -254,6 +253,13 @@ class GoogleSheetsService:
                 )
                 .execute()
             )
+            replies = resp.get("replies", [])
+            if replies and "addSheet" in replies[0]:
+                sheet_id = int(replies[0]["addSheet"]["properties"]["sheetId"])
+            else:
+                sheet_id = self._get_sheet_map(service)[sheet_name]
+        else:
+            sheet_id = sheet_map[sheet_name]
 
         header_range = f"'{sheet_name}'!1:1"
         header_resp = (
@@ -275,10 +281,12 @@ class GoogleSheetsService:
                 )
                 .execute()
             )
+        return sheet_id
 
-    def _registration_exists_in_sheet(
+    def _find_registration_row_numbers(
         self, service: Any, sheet_name: str, registration_id: str
-    ) -> bool:
+    ) -> list[int]:
+        """Return 1-indexed spreadsheet row numbers matching registration_id in column A."""
         column_a_range = f"'{sheet_name}'!A2:A"
         resp = (
             service.spreadsheets()
@@ -287,25 +295,41 @@ class GoogleSheetsService:
             .execute()
         )
         rows = resp.get("values", [])
-        existing_ids = {row[0].strip() for row in rows if row and isinstance(row[0], str)}
-        return registration_id in existing_ids
+        matches: list[int] = []
+        for idx, row in enumerate(rows):
+            if row and isinstance(row[0], str) and row[0].strip() == registration_id:
+                matches.append(idx + 2)
+        return matches
 
-    def _append_row_idempotent(
+    def _upsert_row_idempotent(
         self,
         sheet_name: str,
         headers: list[str],
         registration_id: str,
         row: list[str | int | float],
-    ) -> bool:
-        """Ensure tab + headers exist, then append row only if registration_id is absent.
-
-        Returns True when a new row was appended, or False when it already existed.
-        """
+    ) -> str:
+        """Ensure tab + headers exist, then update existing row or append if absent."""
         with _SHEETS_WRITE_LOCK:
             service = self._create_client()
             self._ensure_worksheet_and_headers(service, sheet_name, headers)
-            if self._registration_exists_in_sheet(service, sheet_name, registration_id):
-                return False
+            row_numbers = self._find_registration_row_numbers(
+                service, sheet_name, registration_id
+            )
+
+            if row_numbers:
+                target_row = row_numbers[0]
+                (
+                    service.spreadsheets()
+                    .values()
+                    .update(
+                        spreadsheetId=self._spreadsheet_id,
+                        range=f"'{sheet_name}'!A{target_row}",
+                        valueInputOption="RAW",
+                        body={"values": [row]},
+                    )
+                    .execute()
+                )
+                return "updated"
 
             (
                 service.spreadsheets()
@@ -319,18 +343,86 @@ class GoogleSheetsService:
                 )
                 .execute()
             )
+            return "appended"
+
+    def delete_registration_row(self, sheet_name: str, registration_id: str) -> bool:
+        """Idempotently delete matching row(s) from the target worksheet by registration ID."""
+        with _SHEETS_WRITE_LOCK:
+            service = self._create_client()
+            sheet_map = self._get_sheet_map(service)
+            if sheet_name not in sheet_map:
+                return False
+
+            sheet_id = sheet_map[sheet_name]
+            row_numbers = self._find_registration_row_numbers(
+                service, sheet_name, registration_id
+            )
+            if not row_numbers:
+                return False
+
+            # Delete from bottom to top so earlier 0-based indices remain valid.
+            requests = [
+                {
+                    "deleteDimension": {
+                        "range": {
+                            "sheetId": sheet_id,
+                            "dimension": "ROWS",
+                            "startIndex": row_num - 1,
+                            "endIndex": row_num,
+                        }
+                    }
+                }
+                for row_num in sorted(row_numbers, reverse=True)
+            ]
+            (
+                service.spreadsheets()
+                .batchUpdate(
+                    spreadsheetId=self._spreadsheet_id,
+                    body={"requests": requests},
+                )
+                .execute()
+            )
             return True
 
-    def sync_buyer(self, record: BuyerRegistration) -> bool:
-        return self._append_row_idempotent(
+    def list_sheet_registration_ids(self) -> dict[str, set[str]]:
+        """Read column-A registration IDs from Buyers and Sellers tabs safely."""
+        with _SHEETS_WRITE_LOCK:
+            service = self._create_client()
+            sheet_map = self._get_sheet_map(service)
+            result: dict[str, set[str]] = {
+                BUYERS_SHEET_NAME: set(),
+                SELLERS_SHEET_NAME: set(),
+            }
+            for sheet_name in (BUYERS_SHEET_NAME, SELLERS_SHEET_NAME):
+                if sheet_name not in sheet_map:
+                    continue
+                resp = (
+                    service.spreadsheets()
+                    .values()
+                    .get(
+                        spreadsheetId=self._spreadsheet_id,
+                        range=f"'{sheet_name}'!A2:A",
+                    )
+                    .execute()
+                )
+                rows = resp.get("values", [])
+                result[sheet_name] = {
+                    row[0].strip()
+                    for row in rows
+                    if row and isinstance(row[0], str) and row[0].strip()
+                }
+            return result
+
+    def sync_buyer(self, record: BuyerRegistration) -> str:
+        return self._upsert_row_idempotent(
             sheet_name=BUYERS_SHEET_NAME,
             headers=BUYER_HEADERS,
             registration_id=record.registration_id,
             row=_build_buyer_row(record),
         )
 
-    def sync_seller(self, record: SellerRegistration) -> bool:
-        return self._append_row_idempotent(
+    def sync_seller(self, record: SellerRegistration) -> str:
+        return self._upsert_row_idempotent(
             sheet_name=SELLERS_SHEET_NAME,
             headers=SELLER_HEADERS,
             registration_id=record.registration_id,
@@ -339,9 +431,9 @@ class GoogleSheetsService:
 
 
 def sync_single_record(db: Session, sync_record: GoogleSheetsSyncRecord) -> bool:
-    """Attempt Google Sheets sync for one tracking record and update SQLite sync state.
+    """Attempt Google Sheets sync (upsert or delete) and update SQLite sync state.
 
-    Returns True if synced (or already present in Google Sheets), False otherwise.
+    Returns True if synced (or already in target state), False otherwise.
     Never raises on Sheets/SQLite update errors so primary registration persistence stays intact.
     """
     if sync_record.sync_status == "synced":
@@ -353,29 +445,54 @@ def sync_single_record(db: Session, sync_record: GoogleSheetsSyncRecord) -> bool
     now = datetime.now(timezone.utc)
     sync_record.attempt_count += 1
     sync_record.last_attempt_at = now
+    operation = (sync_record.operation or "upsert").strip().lower()
 
     try:
         sheets_service = GoogleSheetsService()
-        if sync_record.registration_type == "buyer":
-            buyer = (
-                db.query(BuyerRegistration)
-                .filter(BuyerRegistration.registration_id == sync_record.registration_id)
-                .first()
-            )
-            if buyer is None:
-                raise GoogleSheetsSyncError("Matching buyer record not found in SQLite.")
-            sheets_service.sync_buyer(buyer)
-        elif sync_record.registration_type == "seller":
-            seller = (
-                db.query(SellerRegistration)
-                .filter(SellerRegistration.registration_id == sync_record.registration_id)
-                .first()
-            )
-            if seller is None:
-                raise GoogleSheetsSyncError("Matching seller record not found in SQLite.")
-            sheets_service.sync_seller(seller)
+        if operation == "delete":
+            if sync_record.registration_type == "buyer":
+                sheets_service.delete_registration_row(
+                    BUYERS_SHEET_NAME, sync_record.registration_id
+                )
+            elif sync_record.registration_type == "seller":
+                sheets_service.delete_registration_row(
+                    SELLERS_SHEET_NAME, sync_record.registration_id
+                )
+            else:
+                raise GoogleSheetsSyncError("Unknown registration type for delete sync.")
+        elif operation == "upsert":
+            if sync_record.registration_type == "buyer":
+                buyer = (
+                    db.query(BuyerRegistration)
+                    .filter(BuyerRegistration.registration_id == sync_record.registration_id)
+                    .first()
+                )
+                if buyer is None:
+                    raise GoogleSheetsSyncError("Matching buyer record not found in SQLite.")
+                if buyer.is_deleted:
+                    sheets_service.delete_registration_row(
+                        BUYERS_SHEET_NAME, buyer.registration_id
+                    )
+                else:
+                    sheets_service.sync_buyer(buyer)
+            elif sync_record.registration_type == "seller":
+                seller = (
+                    db.query(SellerRegistration)
+                    .filter(SellerRegistration.registration_id == sync_record.registration_id)
+                    .first()
+                )
+                if seller is None:
+                    raise GoogleSheetsSyncError("Matching seller record not found in SQLite.")
+                if seller.is_deleted:
+                    sheets_service.delete_registration_row(
+                        SELLERS_SHEET_NAME, seller.registration_id
+                    )
+                else:
+                    sheets_service.sync_seller(seller)
+            else:
+                raise GoogleSheetsSyncError("Unknown registration type for sync.")
         else:
-            raise GoogleSheetsSyncError("Unknown registration type for sync.")
+            raise GoogleSheetsSyncError("Unknown sync operation.")
 
         sync_record.sync_status = "synced"
         sync_record.synced_at = datetime.now(timezone.utc)
@@ -384,7 +501,8 @@ def sync_single_record(db: Session, sync_record: GoogleSheetsSyncRecord) -> bool
         sync_record.sync_status = "failed"
         sync_record.last_error = _sanitize_error(exc)
         logger.warning(
-            "Google Sheets sync failed for %s: %s",
+            "Google Sheets %s sync failed for %s: %s",
+            operation,
             sync_record.registration_id,
             sync_record.last_error,
         )
@@ -419,6 +537,7 @@ def sync_pending_records(db: Session) -> list[dict[str, str | int | None]]:
             {
                 "registrationId": sync_record.registration_id,
                 "registrationType": sync_record.registration_type,
+                "operation": sync_record.operation,
                 "syncStatus": sync_record.sync_status,
                 "attemptCount": sync_record.attempt_count,
                 "lastError": sync_record.last_error,

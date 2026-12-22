@@ -26,6 +26,7 @@ from app.services.auth import (
     extract_token_from_request,
     get_current_employee,
     revoke_token_if_valid,
+    verify_csrf_origin,
 )
 from app.services.excel_export import (
     build_buyers_workbook,
@@ -46,15 +47,6 @@ def _resolved_cookie_samesite() -> str:
     if settings.employee_cookie_samesite == "none" and not settings.is_production:
         return "lax"
     return settings.employee_cookie_samesite
-
-
-def _verify_csrf_origin(request: Request) -> None:
-    origin = request.headers.get("Origin")
-    if origin and origin.rstrip("/") not in settings.cors_origins:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Origin not permitted.",
-        )
 
 
 @router.post(
@@ -96,6 +88,7 @@ def employee_login(
 
     return EmployeeSessionResponse(
         username=matched_user,
+        role=settings.resolved_employee_role,
         authenticated=True,
         expiresAt=expires_at,
     )
@@ -112,7 +105,7 @@ def employee_logout(
     db: Session = Depends(get_db),
 ) -> LogoutResponse:
     """Revoke the current JWT server-side and clear the HttpOnly session cookie."""
-    _verify_csrf_origin(request)
+    verify_csrf_origin(request)
     token = extract_token_from_request(request)
     revoke_token_if_valid(token, db)
     response.delete_cookie(
@@ -135,6 +128,7 @@ def employee_me(
 ) -> EmployeeSessionResponse:
     return EmployeeSessionResponse(
         username=employee.username,
+        role=employee.role,
         authenticated=True,
         expiresAt=employee.expires_at,
     )
@@ -143,7 +137,7 @@ def employee_me(
 @router.get(
     "/dashboard",
     response_model=DashboardStatsResponse,
-    summary="Return aggregate registration and Google Sheets sync statistics",
+    summary="Return aggregate active registration and Google Sheets sync statistics",
 )
 def employee_dashboard(
     _employee: Annotated[EmployeeIdentity, Depends(get_current_employee)],
@@ -153,17 +147,45 @@ def employee_dashboard(
         datetime.now(timezone.utc) - timedelta(days=RECENT_WINDOW_DAYS)
     ).replace(tzinfo=None)
 
-    total_buyers = db.query(func.count(BuyerRegistration.id)).scalar() or 0
-    total_sellers = db.query(func.count(SellerRegistration.id)).scalar() or 0
+    total_buyers = (
+        db.query(func.count(BuyerRegistration.id))
+        .filter(BuyerRegistration.is_deleted.is_(False))
+        .scalar()
+        or 0
+    )
+    total_sellers = (
+        db.query(func.count(SellerRegistration.id))
+        .filter(SellerRegistration.is_deleted.is_(False))
+        .scalar()
+        or 0
+    )
     recent_buyers = (
         db.query(func.count(BuyerRegistration.id))
-        .filter(BuyerRegistration.submitted_at >= cutoff_utc)
+        .filter(
+            BuyerRegistration.is_deleted.is_(False),
+            BuyerRegistration.submitted_at >= cutoff_utc,
+        )
         .scalar()
         or 0
     )
     recent_sellers = (
         db.query(func.count(SellerRegistration.id))
-        .filter(SellerRegistration.submitted_at >= cutoff_utc)
+        .filter(
+            SellerRegistration.is_deleted.is_(False),
+            SellerRegistration.submitted_at >= cutoff_utc,
+        )
+        .scalar()
+        or 0
+    )
+    archived_buyers = (
+        db.query(func.count(BuyerRegistration.id))
+        .filter(BuyerRegistration.is_deleted.is_(True))
+        .scalar()
+        or 0
+    )
+    archived_sellers = (
+        db.query(func.count(SellerRegistration.id))
+        .filter(SellerRegistration.is_deleted.is_(True))
         .scalar()
         or 0
     )
@@ -193,6 +215,8 @@ def employee_dashboard(
         totalRegistrations=total_buyers + total_sellers,
         recentBuyerRegistrations=recent_buyers,
         recentSellerRegistrations=recent_sellers,
+        archivedBuyerRegistrations=archived_buyers,
+        archivedSellerRegistrations=archived_sellers,
         recentWindowDays=RECENT_WINDOW_DAYS,
         pendingGoogleSheetsSyncs=pending_syncs,
         failedGoogleSheetsSyncs=failed_syncs,
@@ -213,7 +237,7 @@ def _xlsx_download_response(buffer: object, filename: str) -> StreamingResponse:
 
 @router.get(
     "/exports/buyers.xlsx",
-    summary="Download all buyer registrations as an Excel workbook",
+    summary="Download active buyer registrations as an Excel workbook",
 )
 def export_buyers_excel(
     _employee: Annotated[EmployeeIdentity, Depends(get_current_employee)],
@@ -221,6 +245,7 @@ def export_buyers_excel(
 ) -> StreamingResponse:
     buyers = (
         db.query(BuyerRegistration)
+        .filter(BuyerRegistration.is_deleted.is_(False))
         .order_by(BuyerRegistration.submitted_at.desc(), BuyerRegistration.id.desc())
         .all()
     )
@@ -230,7 +255,7 @@ def export_buyers_excel(
 
 @router.get(
     "/exports/sellers.xlsx",
-    summary="Download all seller registrations as an Excel workbook",
+    summary="Download active seller registrations as an Excel workbook",
 )
 def export_sellers_excel(
     _employee: Annotated[EmployeeIdentity, Depends(get_current_employee)],
@@ -238,6 +263,7 @@ def export_sellers_excel(
 ) -> StreamingResponse:
     sellers = (
         db.query(SellerRegistration)
+        .filter(SellerRegistration.is_deleted.is_(False))
         .order_by(SellerRegistration.submitted_at.desc(), SellerRegistration.id.desc())
         .all()
     )
@@ -247,7 +273,7 @@ def export_sellers_excel(
 
 @router.get(
     "/exports/all.xlsx",
-    summary="Download all buyer and seller registrations in a two-tab Excel workbook",
+    summary="Download all active buyer and seller registrations in a two-tab Excel workbook",
 )
 def export_all_excel(
     _employee: Annotated[EmployeeIdentity, Depends(get_current_employee)],
@@ -255,11 +281,13 @@ def export_all_excel(
 ) -> StreamingResponse:
     buyers = (
         db.query(BuyerRegistration)
+        .filter(BuyerRegistration.is_deleted.is_(False))
         .order_by(BuyerRegistration.submitted_at.desc(), BuyerRegistration.id.desc())
         .all()
     )
     sellers = (
         db.query(SellerRegistration)
+        .filter(SellerRegistration.is_deleted.is_(False))
         .order_by(SellerRegistration.submitted_at.desc(), SellerRegistration.id.desc())
         .all()
     )

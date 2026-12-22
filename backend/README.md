@@ -252,6 +252,7 @@ Internal employee access is configured through `backend/.env` with no public sig
 ```env
 EMPLOYEE_USERNAME=replace_with_employee_username
 EMPLOYEE_PASSWORD=replace_with_strong_employee_password
+EMPLOYEE_ROLE=admin
 JWT_SECRET_KEY=replace_with_a_long_random_secret_key_at_least_32_chars
 JWT_EXPIRY_MINUTES=60
 ```
