@@ -1,0 +1,11 @@
+fastapi
+uvicorn[standard]
+sqlalchemy
+pydantic
+pydantic-settings
+python-dotenv
+email-validator
+google-api-python-client
+google-auth
+PyJWT
+openpyxl
