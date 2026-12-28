@@ -1,0 +1,115 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-greenpermits}
+      POSTGRES_USER: ${POSTGRES_USER:-greenpermits}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-greenpermits_dev_only}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-greenpermits} -d ${POSTGRES_DB:-greenpermits}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  migrate:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-greenpermits}:${POSTGRES_PASSWORD:-greenpermits_dev_only}@postgres:5432/${POSTGRES_DB:-greenpermits}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2", "--no-proxy-headers"]
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-greenpermits}:${POSTGRES_PASSWORD:-greenpermits_dev_only}@postgres:5432/${POSTGRES_DB:-greenpermits}
+      AUTO_CREATE_TABLES: "false"
+      REDIS_URL: redis://redis:6379/0
+      REQUIRE_REDIS_IN_PRODUCTION: ${REQUIRE_REDIS_IN_PRODUCTION:-true}
+      FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:8080}
+      SHEETS_SYNC_INLINE: "false"
+      GOOGLE_SHEETS_ENABLED: ${GOOGLE_SHEETS_ENABLED:-false}
+      GOOGLE_SHEETS_SPREADSHEET_ID: ${GOOGLE_SHEETS_SPREADSHEET_ID:-}
+      GOOGLE_SERVICE_ACCOUNT_FILE: ${GOOGLE_SERVICE_ACCOUNT_FILE:-}
+      EMPLOYEE_USERNAME: ${EMPLOYEE_USERNAME:-admin}
+      EMPLOYEE_PASSWORD: ${EMPLOYEE_PASSWORD:-replace_before_production}
+      EMPLOYEE_ROLE: ${EMPLOYEE_ROLE:-admin}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-local_compose_dev_secret_key_change_before_prod_32chars}
+      TRUST_PROXY_HEADERS: "true"
+      LOG_FORMAT: json
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "${API_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health/live', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: ["python", "-m", "app.worker"]
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-greenpermits}:${POSTGRES_PASSWORD:-greenpermits_dev_only}@postgres:5432/${POSTGRES_DB:-greenpermits}
+      AUTO_CREATE_TABLES: "false"
+      REDIS_URL: redis://redis:6379/0
+      GOOGLE_SHEETS_ENABLED: ${GOOGLE_SHEETS_ENABLED:-false}
+      GOOGLE_SHEETS_SPREADSHEET_ID: ${GOOGLE_SHEETS_SPREADSHEET_ID:-}
+      GOOGLE_SERVICE_ACCOUNT_FILE: ${GOOGLE_SERVICE_ACCOUNT_FILE:-}
+      EMPLOYEE_USERNAME: ${EMPLOYEE_USERNAME:-admin}
+      EMPLOYEE_PASSWORD: ${EMPLOYEE_PASSWORD:-replace_before_production}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-local_compose_dev_secret_key_change_before_prod_32chars}
+      LOG_FORMAT: json
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend.Dockerfile
+    depends_on:
+      - api
+    ports:
+      - "${FRONTEND_PORT:-8080}:80"
+    restart: unless-stopped
+
+volumes:
+  pg_data:
+  redis_data:

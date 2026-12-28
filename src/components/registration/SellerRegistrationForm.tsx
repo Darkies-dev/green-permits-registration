@@ -69,6 +69,7 @@ export function SellerRegistrationForm() {
   const [submitError, setSubmitError] = useState<string | null>(null);
   const isSubmittingRef = useRef(false);
   const submitErrorRef = useRef<HTMLDivElement>(null);
+  const idempotencyKeyRef = useRef<string>(crypto.randomUUID());
 
   const isOtherBusinessType = formData.businessType === 'Other';
   const isOtherMaterialSelected = formData.materialCategories.includes('Other');
@@ -77,6 +78,7 @@ export function SellerRegistrationForm() {
     field: K,
     value: SellerRegistrationFormData[K],
   ) {
+    idempotencyKeyRef.current = crypto.randomUUID();
     const nextData: SellerRegistrationFormData = {
       ...formData,
       [field]: value,
@@ -121,6 +123,7 @@ export function SellerRegistrationForm() {
   }
 
   function handleCategoryToggle(category: MaterialCategory) {
+    idempotencyKeyRef.current = crypto.randomUUID();
     const exists = formData.materialCategories.includes(category);
     const nextCategories = exists
       ? formData.materialCategories.filter((item) => item !== category)
@@ -197,7 +200,10 @@ export function SellerRegistrationForm() {
     setIsSubmitting(true);
 
     try {
-      const registration = await submitSellerRegistration(formData);
+      const registration = await submitSellerRegistration(
+        formData,
+        idempotencyKeyRef.current,
+      );
       navigate('/register/success?role=seller', {
         state: { registration },
       });

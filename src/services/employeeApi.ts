@@ -1,6 +1,11 @@
-import { API_BASE_URL } from '../config/api';
 import type { BuyerRegistrationFormData } from '../types/buyerRegistration';
 import type { SellerRegistrationFormData } from '../types/sellerRegistration';
+import {
+  ApiError,
+  apiFetch,
+  extractDownloadFilename,
+  parseApiErrorResponse,
+} from './apiClient';
 
 export type RegistrationType = 'buyer' | 'seller';
 
@@ -158,84 +163,20 @@ export interface ReconciliationArchiveResponse {
 
 export type ExcelExportKind = 'buyers' | 'sellers' | 'all';
 
-export class EmployeeApiError extends Error {
-  statusCode?: number;
-  isUnauthorized: boolean;
-  fieldErrors?: Record<string, string>;
-
-  constructor(
-    message: string,
-    statusCode?: number,
-    fieldErrors?: Record<string, string>,
-  ) {
-    super(message);
-    this.name = 'EmployeeApiError';
-    this.statusCode = statusCode;
-    this.isUnauthorized = statusCode === 401;
-    this.fieldErrors = fieldErrors;
-  }
-}
-
-interface ValidationDetailItem {
-  loc?: Array<string | number>;
-  msg?: string;
-}
-
-async function parseErrorResponse(
-  response: Response,
-  fallback: string,
-): Promise<{ message: string; fieldErrors?: Record<string, string> }> {
-  try {
-    const body = (await response.json()) as {
-      detail?: string | ValidationDetailItem[];
-    };
-    if (typeof body?.detail === 'string' && body.detail.trim()) {
-      return { message: body.detail };
-    }
-    if (Array.isArray(body?.detail)) {
-      const fieldErrors: Record<string, string> = {};
-      const messages: string[] = [];
-      for (const item of body.detail) {
-        if (!item || typeof item.msg !== 'string') continue;
-        const cleanMsg = item.msg.replace(/^Value error,\s*/i, '').trim();
-        messages.push(cleanMsg);
-        if (Array.isArray(item.loc) && item.loc.length > 0) {
-          const lastKey = item.loc[item.loc.length - 1];
-          if (typeof lastKey === 'string' && lastKey !== 'body') {
-            fieldErrors[lastKey] = cleanMsg;
-          }
-        }
-      }
-      if (messages.length > 0) {
-        return {
-          message:
-            messages.length === 1
-              ? messages[0]
-              : 'Some fields could not be validated. Please review the highlighted fields.',
-          fieldErrors,
-        };
-      }
-    }
-  } catch {
-    // Ignore non-JSON error bodies
-  }
-  return { message: fallback };
-}
+export const EmployeeApiError = ApiError;
 
 async function employeeFetch(
   path: string,
   init: RequestInit = {},
 ): Promise<Response> {
-  try {
-    return await fetch(`${API_BASE_URL}${path}`, {
+  return apiFetch(
+    path,
+    {
       ...init,
       credentials: 'include',
-    });
-  } catch {
-    throw new EmployeeApiError(
-      'Unable to reach the Green Permits server. Ensure the backend is running and try again.',
-    );
-  }
+    },
+    'Unable to reach the Green Permits server. Ensure the backend is running and try again.',
+  );
 }
 
 async function parseJsonOrThrow<T>(
@@ -243,16 +184,17 @@ async function parseJsonOrThrow<T>(
   fallbackError: string,
 ): Promise<T> {
   if (!response.ok) {
-    const parsed = await parseErrorResponse(
+    const parsed = await parseApiErrorResponse(
       response,
       response.status === 401
         ? 'Your session has expired. Please log in again.'
         : fallbackError,
     );
-    throw new EmployeeApiError(
+    throw new ApiError(
       parsed.message,
       response.status,
       parsed.fieldErrors,
+      parsed.requestId,
     );
   }
   return (await response.json()) as T;
@@ -262,7 +204,7 @@ export async function loginEmployee(
   username: string,
   password: string,
 ): Promise<EmployeeSession> {
-  const response = await employeeFetch('/api/employee/login', {
+  const response = await employeeFetch('/api/v1/employee/login', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ username, password }),
@@ -278,14 +220,16 @@ export async function loginEmployee(
 
 export async function logoutEmployee(): Promise<void> {
   try {
-    await employeeFetch('/api/employee/logout', { method: 'POST' });
+    await employeeFetch('/api/v1/employee/logout', { method: 'POST' });
   } catch {
     // Clearing UI session proceeds even if server is unreachable
   }
 }
 
 export async function getEmployeeSession(): Promise<EmployeeSession> {
-  const response = await employeeFetch('/api/employee/me', { method: 'GET' });
+  const response = await employeeFetch('/api/v1/employee/me', {
+    method: 'GET',
+  });
   return parseJsonOrThrow<EmployeeSession>(
     response,
     'Your session has expired. Please log in again.',
@@ -293,7 +237,7 @@ export async function getEmployeeSession(): Promise<EmployeeSession> {
 }
 
 export async function getEmployeeDashboard(): Promise<DashboardStats> {
-  const response = await employeeFetch('/api/employee/dashboard', {
+  const response = await employeeFetch('/api/v1/employee/dashboard', {
     method: 'GET',
   });
   return parseJsonOrThrow<DashboardStats>(
@@ -321,7 +265,7 @@ export async function listAdminRegistrations(params: {
   }
 
   const response = await employeeFetch(
-    `/api/admin/registrations?${query.toString()}`,
+    `/api/v1/admin/registrations?${query.toString()}`,
     { method: 'GET' },
   );
   return parseJsonOrThrow<AdminRegistrationListResponse>(
@@ -335,7 +279,7 @@ export async function getAdminRegistrationDetail(
   registrationId: string,
 ): Promise<AdminRegistrationDetail> {
   const response = await employeeFetch(
-    `/api/admin/registrations/${type}/${encodeURIComponent(registrationId)}`,
+    `/api/v1/admin/registrations/${type}/${encodeURIComponent(registrationId)}`,
     { method: 'GET' },
   );
   return parseJsonOrThrow<AdminRegistrationDetail>(
@@ -349,7 +293,7 @@ export async function updateAdminBuyerRegistration(
   formData: BuyerRegistrationFormData,
 ): Promise<AdminMutationResponse> {
   const response = await employeeFetch(
-    `/api/admin/registrations/buyer/${encodeURIComponent(registrationId)}`,
+    `/api/v1/admin/registrations/buyer/${encodeURIComponent(registrationId)}`,
     {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -370,7 +314,7 @@ export async function updateAdminSellerRegistration(
   formData: SellerRegistrationFormData,
 ): Promise<AdminMutationResponse> {
   const response = await employeeFetch(
-    `/api/admin/registrations/seller/${encodeURIComponent(registrationId)}`,
+    `/api/v1/admin/registrations/seller/${encodeURIComponent(registrationId)}`,
     {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -392,7 +336,7 @@ export async function archiveAdminRegistration(
   registrationId: string,
 ): Promise<AdminMutationResponse> {
   const response = await employeeFetch(
-    `/api/admin/registrations/${type}/${encodeURIComponent(registrationId)}`,
+    `/api/v1/admin/registrations/${type}/${encodeURIComponent(registrationId)}`,
     { method: 'DELETE' },
   );
   return parseJsonOrThrow<AdminMutationResponse>(
@@ -406,7 +350,7 @@ export async function restoreAdminRegistration(
   registrationId: string,
 ): Promise<AdminMutationResponse> {
   const response = await employeeFetch(
-    `/api/admin/registrations/${type}/${encodeURIComponent(registrationId)}/restore`,
+    `/api/v1/admin/registrations/${type}/${encodeURIComponent(registrationId)}/restore`,
     { method: 'POST' },
   );
   return parseJsonOrThrow<AdminMutationResponse>(
@@ -416,7 +360,7 @@ export async function restoreAdminRegistration(
 }
 
 export async function checkSheetsReconciliation(): Promise<ReconciliationPreviewResponse> {
-  const response = await employeeFetch('/api/admin/reconciliation/sheets', {
+  const response = await employeeFetch('/api/v1/admin/reconciliation/sheets', {
     method: 'GET',
   });
   return parseJsonOrThrow<ReconciliationPreviewResponse>(
@@ -428,7 +372,7 @@ export async function checkSheetsReconciliation(): Promise<ReconciliationPreview
 export async function archiveReconciledRegistrations(
   items: Array<{ registrationType: RegistrationType; registrationId: string }>,
 ): Promise<ReconciliationArchiveResponse> {
-  const response = await employeeFetch('/api/admin/reconciliation/archive', {
+  const response = await employeeFetch('/api/v1/admin/reconciliation/archive', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ items }),
@@ -437,15 +381,6 @@ export async function archiveReconciledRegistrations(
     response,
     'Unable to archive selected registrations.',
   );
-}
-
-function extractFilename(
-  contentDisposition: string | null,
-  fallback: string,
-): string {
-  if (!contentDisposition) return fallback;
-  const match = /filename="?([^";]+)"?/i.exec(contentDisposition);
-  return match?.[1]?.trim() || fallback;
 }
 
 const DEFAULT_EXPORT_FILENAMES: Record<ExcelExportKind, string> = {
@@ -457,22 +392,22 @@ const DEFAULT_EXPORT_FILENAMES: Record<ExcelExportKind, string> = {
 export async function downloadEmployeeExport(
   kind: ExcelExportKind,
 ): Promise<void> {
-  const response = await employeeFetch(`/api/employee/exports/${kind}.xlsx`, {
+  const response = await employeeFetch(`/api/v1/employee/exports/${kind}.xlsx`, {
     method: 'GET',
   });
 
   if (!response.ok) {
-    const parsed = await parseErrorResponse(
+    const parsed = await parseApiErrorResponse(
       response,
       response.status === 401
         ? 'Your session has expired. Please log in again.'
         : 'Failed to generate Excel export. Please try again.',
     );
-    throw new EmployeeApiError(parsed.message, response.status);
+    throw new ApiError(parsed.message, response.status, undefined, parsed.requestId);
   }
 
   const blob = await response.blob();
-  const filename = extractFilename(
+  const filename = extractDownloadFilename(
     response.headers.get('Content-Disposition'),
     DEFAULT_EXPORT_FILENAMES[kind],
   );

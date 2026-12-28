@@ -1,17 +1,20 @@
-"""CLI tool to retry pending or failed Google Sheets registration syncs.
+"""CLI tool to manually retry pending or failed Google Sheets registration syncs.
 
 Usage (from the backend/ directory):
     python -m app.sync_pending
 """
 
 from app.config import settings
+from app.core.logging import configure_logging
 from app.database import SessionLocal, engine, init_database
 from app.models import registration as _registration_models  # noqa: F401
 from app.services.google_sheets import sync_pending_records
 
 
 def main() -> int:
-    init_database(engine)
+    configure_logging()
+    if settings.auto_create_tables:
+        init_database(engine)
 
     if not settings.google_sheets_enabled:
         print(
@@ -21,7 +24,7 @@ def main() -> int:
 
     db = SessionLocal()
     try:
-        results = sync_pending_records(db)
+        results = sync_pending_records(db, ignore_backoff=True)
     finally:
         db.close()
 

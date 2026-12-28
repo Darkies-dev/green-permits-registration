@@ -16,6 +16,7 @@ import {
   CardTitle,
 } from '../components/ui/Card';
 import type { RegistrationSuccessResponse } from '../services/registrationApi';
+import { formatSubmissionTimestamp } from '../utils/dateFormat';
 
 interface SuccessLocationState {
   registration?: RegistrationSuccessResponse;
@@ -36,21 +37,6 @@ function isValidRegistrationDetails(
     typeof candidate.status === 'string' &&
     candidate.status.length > 0
   );
-}
-
-function formatSubmissionTimestamp(isoTimestamp: string): string {
-  const hasTimezone = /(?:Z|[+-]\d{2}:\d{2})$/i.test(isoTimestamp);
-  const normalized = hasTimezone ? isoTimestamp : `${isoTimestamp}Z`;
-  const parsed = new Date(normalized);
-
-  if (Number.isNaN(parsed.getTime())) {
-    return isoTimestamp;
-  }
-
-  return new Intl.DateTimeFormat('en-IN', {
-    dateStyle: 'medium',
-    timeStyle: 'short',
-  }).format(parsed);
 }
 
 function formatStatusLabel(status: string): string {

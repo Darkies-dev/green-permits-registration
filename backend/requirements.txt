@@ -1,6 +1,9 @@
 fastapi
 uvicorn[standard]
 sqlalchemy
+alembic
+psycopg[binary]
+redis
 pydantic
 pydantic-settings
 python-dotenv
@@ -9,3 +12,5 @@ google-api-python-client
 google-auth
 PyJWT
 openpyxl
+pytest
+httpx

@@ -9,7 +9,6 @@ from google.auth.exceptions import GoogleAuthError
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -85,11 +84,10 @@ SELLER_HEADERS = [
     "Additional Information",
 ]
 
-# In-process lock serialises worksheet reads/writes within a single Python process.
-# Note: This does not coordinate across multiple independent OS processes (e.g.
-# multi-worker Uvicorn or a concurrent CLI run); column-A existence checks provide
-# idempotency per operation, and production multi-worker setups should use a single
-# sync worker or external lock.
+# In-process lock serialises worksheet writes within a single worker process.
+# Across multiple worker processes, PostgreSQL FOR UPDATE SKIP LOCKED ensures each
+# registration_id is claimed by at most one worker at a time, and column-A checks
+# ensure idempotency on Google Sheets writes.
 _SHEETS_WRITE_LOCK = threading.Lock()
 
 
@@ -97,7 +95,7 @@ class GoogleSheetsSyncError(Exception):
     """Sanitised error raised when Google Sheets synchronisation fails."""
 
 
-def _sanitize_error(exc: Exception) -> str:
+def sanitize_sheets_error(exc: Exception) -> str:
     """Return a safe, short error description without paths, keys, or PII."""
     if isinstance(exc, GoogleSheetsSyncError):
         return str(exc)[:300]
@@ -111,6 +109,9 @@ def _sanitize_error(exc: Exception) -> str:
     if isinstance(exc, OSError):
         return "Network or transport error while reaching Google Sheets."
     return f"Google Sheets sync error ({type(exc).__name__})."
+
+
+_sanitize_error = sanitize_sheets_error
 
 
 def _format_timestamp_utc(value: datetime) -> str:
@@ -431,117 +432,42 @@ class GoogleSheetsService:
 
 
 def sync_single_record(db: Session, sync_record: GoogleSheetsSyncRecord) -> bool:
-    """Attempt Google Sheets sync (upsert or delete) and update SQLite sync state.
+    """Synchronise one specific outbox record immediately (used for direct/inline calls)."""
+    from app.services.worker import default_worker_id, process_claimed_job, utc_now
 
-    Returns True if synced (or already in target state), False otherwise.
-    Never raises on Sheets/SQLite update errors so primary registration persistence stays intact.
-    """
     if sync_record.sync_status == "synced":
         return True
-
     if not settings.google_sheets_enabled:
         return False
 
-    now = datetime.now(timezone.utc)
+    worker_id = default_worker_id()
+    sync_record.sync_status = "processing"
+    sync_record.locked_by = worker_id
     sync_record.attempt_count += 1
-    sync_record.last_attempt_at = now
-    operation = (sync_record.operation or "upsert").strip().lower()
+    sync_record.last_attempt_at = utc_now()
+    db.commit()
 
-    try:
-        sheets_service = GoogleSheetsService()
-        if operation == "delete":
-            if sync_record.registration_type == "buyer":
-                sheets_service.delete_registration_row(
-                    BUYERS_SHEET_NAME, sync_record.registration_id
-                )
-            elif sync_record.registration_type == "seller":
-                sheets_service.delete_registration_row(
-                    SELLERS_SHEET_NAME, sync_record.registration_id
-                )
-            else:
-                raise GoogleSheetsSyncError("Unknown registration type for delete sync.")
-        elif operation == "upsert":
-            if sync_record.registration_type == "buyer":
-                buyer = (
-                    db.query(BuyerRegistration)
-                    .filter(BuyerRegistration.registration_id == sync_record.registration_id)
-                    .first()
-                )
-                if buyer is None:
-                    raise GoogleSheetsSyncError("Matching buyer record not found in SQLite.")
-                if buyer.is_deleted:
-                    sheets_service.delete_registration_row(
-                        BUYERS_SHEET_NAME, buyer.registration_id
-                    )
-                else:
-                    sheets_service.sync_buyer(buyer)
-            elif sync_record.registration_type == "seller":
-                seller = (
-                    db.query(SellerRegistration)
-                    .filter(SellerRegistration.registration_id == sync_record.registration_id)
-                    .first()
-                )
-                if seller is None:
-                    raise GoogleSheetsSyncError("Matching seller record not found in SQLite.")
-                if seller.is_deleted:
-                    sheets_service.delete_registration_row(
-                        SELLERS_SHEET_NAME, seller.registration_id
-                    )
-                else:
-                    sheets_service.sync_seller(seller)
-            else:
-                raise GoogleSheetsSyncError("Unknown registration type for sync.")
-        else:
-            raise GoogleSheetsSyncError("Unknown sync operation.")
+    result = process_claimed_job(db, job_id=sync_record.id, worker_id=worker_id)
+    db.refresh(sync_record)
+    return result.get("syncStatus") == "synced"
 
-        sync_record.sync_status = "synced"
-        sync_record.synced_at = datetime.now(timezone.utc)
-        sync_record.last_error = None
-    except Exception as exc:
-        sync_record.sync_status = "failed"
-        sync_record.last_error = _sanitize_error(exc)
-        logger.warning(
-            "Google Sheets %s sync failed for %s: %s",
-            operation,
-            sync_record.registration_id,
-            sync_record.last_error,
+
+def sync_pending_records(
+    db: Session, ignore_backoff: bool = True
+) -> list[dict[str, str | int | None]]:
+    """Process all pending/failed/expired-lease records via the shared outbox processor."""
+    from app.services.worker import default_worker_id, run_worker_batch
+
+    worker_id = default_worker_id()
+    all_results: list[dict[str, str | int | None]] = []
+    while True:
+        batch = run_worker_batch(
+            db,
+            worker_id=worker_id,
+            batch_size=25,
+            ignore_backoff=ignore_backoff,
         )
-
-    try:
-        db.commit()
-        db.refresh(sync_record)
-    except SQLAlchemyError:
-        db.rollback()
-        logger.warning(
-            "Failed to persist Google Sheets sync status update for %s.",
-            sync_record.registration_id,
-        )
-        return False
-
-    return sync_record.sync_status == "synced"
-
-
-def sync_pending_records(db: Session) -> list[dict[str, str | int | None]]:
-    """Retry all pending or failed sync records without modifying already-synced entries."""
-    pending_records = (
-        db.query(GoogleSheetsSyncRecord)
-        .filter(GoogleSheetsSyncRecord.sync_status.in_(["pending", "failed"]))
-        .order_by(GoogleSheetsSyncRecord.created_at.asc())
-        .all()
-    )
-
-    results: list[dict[str, str | int | None]] = []
-    for sync_record in pending_records:
-        sync_single_record(db, sync_record)
-        results.append(
-            {
-                "registrationId": sync_record.registration_id,
-                "registrationType": sync_record.registration_type,
-                "operation": sync_record.operation,
-                "syncStatus": sync_record.sync_status,
-                "attemptCount": sync_record.attempt_count,
-                "lastError": sync_record.last_error,
-            }
-        )
-
-    return results
+        if not batch:
+            break
+        all_results.extend(batch)
+    return all_results

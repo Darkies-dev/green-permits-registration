@@ -4,7 +4,7 @@ import hmac
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Annotated, Any
+from typing import Annotated, Any, Protocol
 
 import jwt
 from fastapi import Depends, HTTPException, Request, status
@@ -20,6 +20,15 @@ JWT_ISSUER = "green-permits-api"
 
 
 @dataclass(frozen=True)
+class AuthenticatedAccount:
+    """Resolved internal account returned by an authentication provider."""
+
+    username: str
+    role: str
+    is_active: bool = True
+
+
+@dataclass(frozen=True)
 class EmployeeIdentity:
     """Verified employee identity extracted from a valid JWT."""
 
@@ -29,26 +38,88 @@ class EmployeeIdentity:
     expires_at: datetime
 
 
-def authenticate_employee_credentials(username: str, password: str) -> str | None:
-    """Verify configured employee credentials in constant time."""
-    if not settings.employee_auth_configured:
+class EmployeeAuthProvider(Protocol):
+    """Modular provider interface allowing future DB-backed multi-user auth."""
+
+    def is_configured(self) -> bool:
+        """Return True when the provider has valid runtime configuration."""
+        ...
+
+    def authenticate(
+        self, username: str, password: str, db: Session | None = None
+    ) -> AuthenticatedAccount | None:
+        """Verify credentials and return an active account or None."""
+        ...
+
+    def resolve_account(
+        self, username: str, db: Session
+    ) -> AuthenticatedAccount | None:
+        """Look up an active account and its server-authoritative role."""
+        ...
+
+
+class EnvEmployeeAuthProvider:
+    """Single-account MVP provider backed by environment configuration."""
+
+    def is_configured(self) -> bool:
+        return settings.employee_auth_configured
+
+    def authenticate(
+        self, username: str, password: str, db: Session | None = None
+    ) -> AuthenticatedAccount | None:
+        if not self.is_configured():
+            return None
+
+        expected_user = settings.employee_username.strip()
+        expected_pass = settings.employee_password
+
+        user_ok = hmac.compare_digest(
+            username.strip().encode("utf-8"),
+            expected_user.encode("utf-8"),
+        )
+        pass_ok = hmac.compare_digest(
+            password.encode("utf-8"),
+            expected_pass.encode("utf-8"),
+        )
+        if user_ok and pass_ok:
+            return AuthenticatedAccount(
+                username=expected_user,
+                role=settings.resolved_employee_role,
+                is_active=True,
+            )
         return None
 
-    expected_user = settings.employee_username.strip()
-    expected_pass = settings.employee_password
+    def resolve_account(
+        self, username: str, db: Session
+    ) -> AuthenticatedAccount | None:
+        if not self.is_configured():
+            return None
+        expected_user = settings.employee_username.strip()
+        if not hmac.compare_digest(
+            username.encode("utf-8"), expected_user.encode("utf-8")
+        ):
+            return None
+        return AuthenticatedAccount(
+            username=expected_user,
+            role=settings.resolved_employee_role,
+            is_active=True,
+        )
 
-    user_ok = hmac.compare_digest(
-        username.strip().encode("utf-8"),
-        expected_user.encode("utf-8"),
-    )
-    pass_ok = hmac.compare_digest(
-        password.encode("utf-8"),
-        expected_pass.encode("utf-8"),
-    )
 
-    if user_ok and pass_ok:
-        return expected_user
-    return None
+_default_auth_provider: EmployeeAuthProvider = EnvEmployeeAuthProvider()
+
+
+def get_auth_provider() -> EmployeeAuthProvider:
+    """Return the active employee authentication provider."""
+    return _default_auth_provider
+
+
+def authenticate_employee_credentials(
+    username: str, password: str, db: Session | None = None
+) -> str | None:
+    """Verify configured employee credentials via the active auth provider."""
+    account = get_auth_provider().authenticate(username, password, db=db)
+    return account.username if account is not None else None
 
 
 def create_employee_jwt(username: str) -> tuple[str, datetime]:
@@ -96,7 +167,7 @@ def _decode_jwt(token: str) -> dict[str, Any]:
 
 
 def revoke_token_if_valid(token: str | None, db: Session) -> None:
-    """Persist the token jti in SQLite so logged-out JWTs cannot be replayed."""
+    """Persist the token jti in the database so logged-out JWTs cannot be replayed."""
     if not token or not settings.jwt_secret_key.strip():
         return
 
@@ -140,9 +211,10 @@ def verify_csrf_origin(request: Request) -> None:
 def get_current_employee(
     request: Request,
     db: Session = Depends(get_db),
+    auth_provider: EmployeeAuthProvider = Depends(get_auth_provider),
 ) -> EmployeeIdentity:
     """Validate the incoming employee session and raise HTTP 401 on any failure."""
-    if not settings.employee_auth_configured:
+    if not auth_provider.is_configured():
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Employee authentication is not configured.",
@@ -171,9 +243,9 @@ def get_current_employee(
     subject = str(payload.get("sub", ""))
     jti = str(payload.get("jti", ""))
     exp_ts = int(payload.get("exp", 0))
-    expected_user = settings.employee_username.strip()
 
-    if not hmac.compare_digest(subject.encode("utf-8"), expected_user.encode("utf-8")):
+    account = auth_provider.resolve_account(subject, db)
+    if account is None or not account.is_active:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid authentication session. Please log in again.",
@@ -190,10 +262,10 @@ def get_current_employee(
             detail="Your session has ended. Please log in again.",
         )
 
-    # Role is always derived server-side from configuration, never from client input.
+    # Role is always resolved server-side by the auth provider, never from client input.
     return EmployeeIdentity(
-        username=subject,
-        role=settings.resolved_employee_role,
+        username=account.username,
+        role=account.role,
         jti=jti,
         expires_at=datetime.fromtimestamp(exp_ts, tz=timezone.utc),
     )

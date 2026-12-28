@@ -122,7 +122,7 @@ class AdminMutationResponse(BaseModel):
 
 
 class ReconciliationMismatchItem(BaseModel):
-    """Active SQLite registration that is missing from its Google Sheets tab."""
+    """Active SQLite/PostgreSQL registration missing from its Google Sheets tab."""
 
     registrationId: str
     registrationType: RegistrationType
@@ -135,7 +135,7 @@ class ReconciliationMismatchItem(BaseModel):
 
 
 class ReconciliationPreviewResponse(BaseModel):
-    """Read-only comparison between active SQLite rows and Google Sheets tabs."""
+    """Read-only comparison between active DB rows and Google Sheets tabs."""
 
     checkedAt: datetime
     activeBuyerCount: int
@@ -158,3 +158,21 @@ class ReconciliationArchiveResponse(BaseModel):
     archivedIds: list[str]
     skippedIds: list[str]
     message: str
+
+
+class AdminAuditLogItem(BaseModel):
+    id: int
+    adminUsername: str
+    action: str
+    registrationId: str | None = None
+    registrationType: str | None = None
+    details: str | None = None
+    createdAt: datetime
+
+
+class AdminAuditLogListResponse(BaseModel):
+    items: list[AdminAuditLogItem]
+    total: int
+    page: int
+    pageSize: int
+    totalPages: int
