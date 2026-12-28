@@ -112,37 +112,32 @@ def claim_next_jobs(
         db.commit()
         return claimed_ids
 
-    # SQLite fallback: select candidate IDs then claim each row with optimistic CAS WHERE clause.
-    candidate_ids = (
-        db.execute(
-            select(GoogleSheetsSyncRecord.id)
-            .where(_claimable_filter(now, ignore_backoff=ignore_backoff))
-            .order_by(GoogleSheetsSyncRecord.created_at.asc(), GoogleSheetsSyncRecord.id.asc())
-            .limit(batch_size)
-        )
-        .scalars()
-        .all()
+    # SQLite fallback: single atomic UPDATE ... WHERE id IN (subquery) RETURNING id.
+    # Because UPDATE is the outermost statement, SQLite acquires a write lock immediately
+    # before evaluating the inner SELECT, preventing dual-read-snapshot duplicate claims
+    # and SHARED->RESERVED lock upgrade deadlocks.
+    candidate_subquery = (
+        select(GoogleSheetsSyncRecord.id)
+        .where(_claimable_filter(now, ignore_backoff=ignore_backoff))
+        .order_by(GoogleSheetsSyncRecord.created_at.asc(), GoogleSheetsSyncRecord.id.asc())
+        .limit(batch_size)
     )
-
-    claimed_ids = []
-    for job_id in candidate_ids:
-        cas_stmt = (
-            update(GoogleSheetsSyncRecord)
-            .where(
-                GoogleSheetsSyncRecord.id == job_id,
-                _claimable_filter(now, ignore_backoff=ignore_backoff),
-            )
-            .values(
-                sync_status="processing",
-                locked_by=worker_id,
-                locked_until=lease_until,
-                attempt_count=GoogleSheetsSyncRecord.attempt_count + 1,
-                last_attempt_at=now,
-            )
+    claim_stmt = (
+        update(GoogleSheetsSyncRecord)
+        .where(
+            GoogleSheetsSyncRecord.id.in_(candidate_subquery),
+            _claimable_filter(now, ignore_backoff=ignore_backoff),
         )
-        result = db.execute(cas_stmt)
-        if result.rowcount == 1:
-            claimed_ids.append(job_id)
+        .values(
+            sync_status="processing",
+            locked_by=worker_id,
+            locked_until=lease_until,
+            attempt_count=GoogleSheetsSyncRecord.attempt_count + 1,
+            last_attempt_at=now,
+        )
+        .returning(GoogleSheetsSyncRecord.id)
+    )
+    claimed_ids = list(db.execute(claim_stmt).scalars().all())
     db.commit()
     return claimed_ids
 

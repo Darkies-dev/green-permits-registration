@@ -43,7 +43,7 @@ def build_engine(raw_url: str | None = None) -> Engine:
             cursor = dbapi_connection.cursor()
             cursor.execute("PRAGMA journal_mode=WAL;")
             cursor.execute("PRAGMA synchronous=NORMAL;")
-            cursor.execute("PRAGMA busy_timeout=5000;")
+            cursor.execute("PRAGMA busy_timeout=10000;")
             cursor.execute("PRAGMA foreign_keys=ON;")
             cursor.close()
 

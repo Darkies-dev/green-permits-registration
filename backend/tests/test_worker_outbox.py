@@ -92,13 +92,12 @@ def test_worker_crash_recovery_reclaims_expired_lease(client, db_session, monkey
 
 
 def test_concurrent_workers_do_not_double_claim_same_job(client, db_session) -> None:
-    reg_ids = []
     for i in range(4):
-        r = client.post(
+        resp = client.post(
             "/api/v1/registrations/buyers",
             json=make_buyer_payload(companyName=f"Claim Corp {i}"),
         )
-        reg_ids.append(r.json()["registrationId"])
+        assert resp.status_code == 201
 
     def claim_once(worker_name: str) -> list[int]:
         with SessionLocal() as local_db:
@@ -110,6 +109,46 @@ def test_concurrent_workers_do_not_double_claim_same_job(client, db_session) -> 
     all_claimed = claimed_lists[0] + claimed_lists[1]
     assert len(all_claimed) == len(set(all_claimed))
     assert len(all_claimed) == 4
+
+
+def test_concurrent_workers_drain_all_eligible_jobs_without_duplicates(
+    client, db_session
+) -> None:
+    expected_ids: set[str] = set()
+    for i in range(10):
+        resp = client.post(
+            "/api/v1/registrations/buyers",
+            json=make_buyer_payload(companyName=f"Drain Corp {i}"),
+        )
+        assert resp.status_code == 201
+        expected_ids.add(resp.json()["registrationId"])
+
+    def drain_worker(worker_name: str) -> list[int]:
+        claimed: list[int] = []
+        while True:
+            with SessionLocal() as local_db:
+                batch = claim_next_jobs(local_db, worker_id=worker_name, batch_size=2)
+                if not batch:
+                    break
+                claimed.extend(batch)
+        return claimed
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        worker_batches = list(
+            pool.map(drain_worker, ["worker-1", "worker-2", "worker-3"])
+        )
+
+    combined = [job_id for batch in worker_batches for job_id in batch]
+    assert len(combined) == len(set(combined))
+    assert len(combined) == 10
+
+    db_reg_ids = {
+        row.registration_id
+        for row in db_session.query(GoogleSheetsSyncRecord)
+        .filter(GoogleSheetsSyncRecord.id.in_(combined))
+        .all()
+    }
+    assert db_reg_ids == expected_ids
 
 
 def test_stale_version_edit_during_sync_requeues_job(client, db_session, monkeypatch) -> None:
